@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hand Control</string>
+    <string name="accessibility_label">Hand Control</string>
+    <string name="accessibility_description">Lets Hand Control tap, swipe, scroll and press Home, Back and other system buttons for you when you make hand gestures in front of the front camera. Nothing is recorded or sent anywhere.</string>
+</resources>
