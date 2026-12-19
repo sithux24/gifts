@@ -8,6 +8,8 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
+import kotlin.math.exp
+import kotlin.math.hypot
 
 enum class MenuAction(val label: String) {
     HOME("Home"),
@@ -18,6 +20,8 @@ enum class MenuAction(val label: String) {
     SCREENSHOT("Screenshot"),
     VOLUME_UP("Volume +"),
     VOLUME_DOWN("Volume -"),
+    MUTE("Mute"),
+    PLAY_PAUSE("Play / pause"),
     LOCK("Lock screen"),
     POWER("Power menu"),
     PAUSE("Pause"),
@@ -27,14 +31,19 @@ enum class MenuAction(val label: String) {
 /**
  * Full-screen, touch-transparent overlay. Draws the hand cursor, hold progress,
  * status text and the quick menu. The menu is hit-tested here, so it never
- * depends on injected touches reaching it.
+ * depends on injected touches reaching it. The cursor glides toward its target
+ * every screen refresh, so it looks smooth even when the camera gives ~20 frames a second.
  */
 class OverlayView(context: Context) : View(context) {
 
     var cursor: CursorState? = null
+        set(value) {
+            if (value == null) seeded = false
+            field = value
+        }
     var statusText: String? = null
     var showLabels = true
-    var cursorDp = 22
+    var cursorDp = 9
     var menuOpen = false
         set(value) {
             field = value
@@ -44,6 +53,11 @@ class OverlayView(context: Context) : View(context) {
     private var hover: MenuAction? = null
     private val tileRects = LinkedHashMap<MenuAction, RectF>()
     private val loc = IntArray(2)
+
+    private var seeded = false
+    private var dispX = 0f
+    private var dispY = 0f
+    private var lastDraw = 0L
 
     private var flashX = 0f
     private var flashY = 0f
@@ -96,9 +110,9 @@ class OverlayView(context: Context) : View(context) {
         val cols = 3
         val gap = w * 0.03f
         val tileW = (w * 0.9f - gap * (cols - 1)) / cols
-        val tileH = h * 0.085f
+        val tileH = h * 0.07f
         val left = w * 0.05f
-        val top = h * 0.2f
+        val top = h * 0.17f
         for ((i, a) in actions.withIndex()) {
             val col = i % cols
             val row = i / cols
@@ -125,7 +139,7 @@ class OverlayView(context: Context) : View(context) {
     private fun drawMenu(canvas: Canvas) {
         fill.color = Color.argb(150, 0, 0, 0)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fill)
-        text.textSize = width * 0.042f
+        text.textSize = width * 0.04f
         for ((a, r) in tileRects) {
             val hot = a == hover
             fill.color = if (hot) Color.argb(240, 41, 182, 246) else Color.argb(220, 40, 44, 52)
@@ -136,17 +150,32 @@ class OverlayView(context: Context) : View(context) {
             text.color = Color.WHITE
             canvas.drawText(a.label, r.centerX(), r.centerY() + text.textSize * 0.35f, text)
         }
-        text.textSize = width * 0.04f
+        text.textSize = width * 0.038f
         canvas.drawText(
-            "Point to a tile, then pinch to choose",
-            width / 2f, height * 0.2f - width * 0.05f, text
+            "Point at a tile, then pinch to choose",
+            width / 2f, height * 0.17f - width * 0.05f, text
         )
     }
 
     private fun drawCursor(canvas: Canvas) {
         val c = cursor ?: return
-        val cx = c.x - loc[0]
-        val cy = c.y - loc[1]
+        val now = SystemClock.uptimeMillis()
+        if (!seeded) {
+            dispX = c.x
+            dispY = c.y
+            seeded = true
+            lastDraw = now
+        } else {
+            val dt = (now - lastDraw).coerceIn(1L, 50L).toFloat()
+            val k = 1f - exp(-dt / 30f)
+            dispX += (c.x - dispX) * k
+            dispY += (c.y - dispY) * k
+            lastDraw = now
+        }
+        if (hypot(c.x - dispX, c.y - dispY) > 0.6f) postInvalidateOnAnimation()
+
+        val cx = dispX - loc[0]
+        val cy = dispY - loc[1]
         val r = cursorDp * density
         val alpha = if (c.dim) 80 else 255
         val color = when (c.mode) {
@@ -159,39 +188,40 @@ class OverlayView(context: Context) : View(context) {
 
         if (c.mode == CursorMode.DRAG) {
             line.color = Color.argb(alpha, 255, 167, 38)
-            line.strokeWidth = 6f * density
+            line.strokeWidth = 2.5f * density
             canvas.drawLine(c.anchorX - loc[0], c.anchorY - loc[1], cx, cy, line)
             fill.color = Color.argb(alpha, 255, 167, 38)
-            canvas.drawCircle(c.anchorX - loc[0], c.anchorY - loc[1], r * 0.3f, fill)
+            canvas.drawCircle(c.anchorX - loc[0], c.anchorY - loc[1], r * 0.35f, fill)
         }
         if (c.mode == CursorMode.PINCH) {
             fill.color = Color.argb(110, 102, 187, 106)
             canvas.drawCircle(cx, cy, r, fill)
         }
         ring.color = Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
-        ring.strokeWidth = 3f * density
+        ring.strokeWidth = 2f * density
         canvas.drawCircle(cx, cy, r, ring)
         fill.color = Color.argb(alpha, 255, 255, 255)
-        canvas.drawCircle(cx, cy, r * 0.22f, fill)
+        canvas.drawCircle(cx, cy, r * 0.25f, fill)
 
         if (c.progress > 0f) {
             ring.color = Color.argb(alpha, 255, 235, 59)
-            ring.strokeWidth = 5f * density
-            val rr = r + 8f * density
+            ring.strokeWidth = 3f * density
+            val rr = r + 5f * density
             arcRect.set(cx - rr, cy - rr, cx + rr, cy + rr)
             canvas.drawArc(arcRect, -90f, 360f * c.progress, false, ring)
         }
-        if (showLabels && c.label != null && !c.dim) {
-            text.textSize = 15f * density
-            val ty = cy + r + 30f * density
-            val tw = text.measureText(c.label)
+        val label = c.label
+        if (showLabels && label != null && !c.dim) {
+            text.textSize = 13f * density
+            val ty = cy + r + 26f * density
+            val tw = text.measureText(label)
             fill.color = Color.argb(170, 0, 0, 0)
             canvas.drawRoundRect(
-                RectF(cx - tw / 2f - 12f * density, ty - 20f * density, cx + tw / 2f + 12f * density, ty + 8f * density),
-                16f * density, 16f * density, fill
+                RectF(cx - tw / 2f - 10f * density, ty - 18f * density, cx + tw / 2f + 10f * density, ty + 7f * density),
+                14f * density, 14f * density, fill
             )
             text.color = Color.WHITE
-            canvas.drawText(c.label, cx, ty, text)
+            canvas.drawText(label, cx, ty, text)
         }
     }
 
@@ -204,21 +234,21 @@ class OverlayView(context: Context) : View(context) {
         }
         val f = t / 300f
         ring.color = Color.argb((255 * (1f - f)).toInt(), Color.red(flashColor), Color.green(flashColor), Color.blue(flashColor))
-        ring.strokeWidth = 4f * density
-        canvas.drawCircle(flashX - loc[0], flashY - loc[1], cursorDp * density * (1f + 1.6f * f), ring)
+        ring.strokeWidth = 3f * density
+        canvas.drawCircle(flashX - loc[0], flashY - loc[1], cursorDp * density * (1f + 1.8f * f), ring)
         postInvalidateOnAnimation()
     }
 
     private fun drawStatus(canvas: Canvas) {
         val msg = statusText ?: return
-        text.textSize = 16f * density
+        text.textSize = 15f * density
         val tw = text.measureText(msg)
         val cx = width / 2f
         val cy = height * 0.07f
         fill.color = Color.argb(200, 20, 20, 20)
         canvas.drawRoundRect(
-            RectF(cx - tw / 2f - 18f * density, cy - 26f * density, cx + tw / 2f + 18f * density, cy + 14f * density),
-            24f * density, 24f * density, fill
+            RectF(cx - tw / 2f - 18f * density, cy - 24f * density, cx + tw / 2f + 18f * density, cy + 12f * density),
+            22f * density, 22f * density, fill
         )
         text.color = Color.WHITE
         canvas.drawText(msg, cx, cy, text)

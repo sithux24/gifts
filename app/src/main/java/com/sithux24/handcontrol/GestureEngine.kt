@@ -1,14 +1,15 @@
 package com.sithux24.handcontrol
 
 import android.content.Context
-import kotlin.math.abs
 import kotlin.math.hypot
-import kotlin.math.min
 
 /** One tracked hand. nx/ny are 0..1 in the upright, mirrored camera frame. aspect = width / height. */
 class Hand(val nx: FloatArray, val ny: FloatArray, val aspect: Float)
 
-enum class Pose { NONE, POINT, PINCH, TWO, PALM, FIST, THUMB_UP, THUMB_DOWN, OTHER }
+enum class Pose {
+    NONE, POINT, PINCH, PALM, FOUR, TWO, THREE, ROCK, SHAKA, PINKY, MENU3,
+    FIST, THUMB_UP, THUMB_DOWN, OTHER
+}
 
 enum class CursorMode { IDLE, POINT, PINCH, DRAG, SCROLL }
 
@@ -30,14 +31,14 @@ interface ControlSink {
     fun cursor(state: CursorState)
     fun hideCursor()
     fun tap(x: Float, y: Float)
-    fun longPress(x: Float, y: Float)
     fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long)
-    fun isGestureBusy(): Boolean
+    fun touchBegin(x: Float, y: Float, holdMs: Long)
+    fun touchMove(x: Float, y: Float)
+    fun touchEnd(x: Float, y: Float)
     fun menuVisible(): Boolean
     fun toggleMenu()
     fun menuTap(x: Float, y: Float)
-    fun home()
-    fun back()
+    fun perform(action: MenuAction)
     fun isRinging(): Boolean
     fun answerCall()
     fun declineCall()
@@ -46,55 +47,63 @@ interface ControlSink {
 }
 
 /**
- * Turns hand landmarks into phone actions.
+ * Turns hand landmarks into phone actions (normal mode, hand 30-60 cm from the camera).
  *
- *  Point (index finger only)      move the cursor
- *  Pinch (thumb + index) quick    tap where you pinched
- *  Pinch, hold still              long press
- *  Pinch, move, release           swipe from pinch point to release point
- *  Two fingers up                 scroll: hand above start = page up/down continuously
- *  Open palm, hold                open / close the quick menu
- *  Thumb up, hold                 Home (or answer a ringing call)
- *  Thumb down, hold               Back (or decline a ringing call)
- *  Fist                           rest, does nothing
+ *  Index finger only           cursor
+ *  Pinch, release              tap (cursor freezes while you close your fingers, so taps land where you aimed)
+ *  Pinch, move                 live drag / scroll
+ *  Pinch, hold still, move     grab and move an icon (touch-and-hold, then drag)
+ *  Open palm, move             scroll / swipe (the page follows your palm)
+ *  Thumb up / down             volume up / down
+ *  Hold 1 s: fist = back, two fingers = home, index+little = recent apps,
+ *            thumb+little = notifications, little finger = play/pause,
+ *            four fingers (thumb across palm) = screenshot, index+middle+little = quick menu
+ *  Hold 1.5 s: three fingers = pause / resume
  */
 class GestureEngine(context: Context, private val sinkProvider: () -> ControlSink?) {
 
     private val ctx = context.applicationContext
     private val fx = OneEuroFilter(1.0, 0.012)
     private val fy = OneEuroFilter(1.0, 0.012)
-
-    private class Sample(val t: Long, val x: Float, val y: Float)
-
-    private val history = java.util.ArrayDeque<Sample>()
+    private val pfx = OneEuroFilter(1.0, 0.01)
+    private val pfy = OneEuroFilter(1.0, 0.01)
 
     private var curX = 0f
     private var curY = 0f
     private var hasPos = false
-    private var handY = 0f
 
     private var pose = Pose.NONE
     private var cand = Pose.NONE
     private var candSince = 0L
     private var pinchRaw = false
+    private var closing = false
     private var lastSeen = 0L
 
     // pinch
     private var pinchStart = 0L
     private var anchorX = 0f
     private var anchorY = 0f
-    private var dragging = false
-    private var longFired = false
+    private var touching = false
+    private var grabbed = false
+    private var touchX = 0f
+    private var touchY = 0f
 
-    // scroll
-    private var scrollRef = 0f
-    private var lastScroll = 0L
+    // palm scroll
+    private var palmRefX = 0f
+    private var palmRefY = 0f
+    private var palmX = 0f
+    private var palmY = 0f
 
     // hold gestures
     private var holdPose = Pose.NONE
     private var holdStart = 0L
     private var holdFired = false
     private var cooldownUntil = 0L
+
+    // thumbs
+    private var thumbStart = 0L
+    private var nextVolume = 0L
+    private var thumbFired = false
 
     fun onFrame(hand: Hand?, now: Long) {
         val s = sinkProvider() ?: return
@@ -113,41 +122,48 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
         val w = s.screenWidth().toFloat()
         val h = s.screenHeight().toFloat()
         if (w <= 0f || h <= 0f) return
-
         lastSeen = now
-        handY = (hand.ny[8] + hand.ny[12]) / 2f
 
         // Map index fingertip to the screen using a central part of the camera view.
         val region = 0.72f - 0.42f * cfg.speed / 100f
         val tx = (((hand.nx[8] - 0.5f) / region + 0.5f).coerceIn(0f, 1f)) * w
         val ty = (((hand.ny[8] - 0.45f) / (region * 0.9f) + 0.5f).coerceIn(0f, 1f)) * h
-        val minCut = 3.0 - 2.6 * cfg.smoothing / 100.0
+        val minCut = 3.2 - 2.8 * cfg.smoothing / 100.0
         fx.setParams(minCut, 0.012)
         fy.setParams(minCut, 0.012)
+        pfx.setParams(minCut, 0.01)
+        pfy.setParams(minCut, 0.01)
         val tSec = now / 1000.0
         val sx = fx.filter(tx.toDouble(), tSec).toFloat()
         val sy = fy.filter(ty.toDouble(), tSec).toFloat()
+        // Palm position (relative, in screen pixels) for palm scrolling.
+        palmX = pfx.filter((((hand.nx[9] - 0.5f) / region) * w * 1.25f).toDouble(), tSec).toFloat()
+        palmY = pfy.filter((((hand.ny[9] - 0.5f) / (region * 0.9f)) * h * 1.25f).toDouble(), tSec).toFloat()
+
         if (!hasPos) {
             curX = sx
             curY = sy
             hasPos = true
         }
-        history.addLast(Sample(now, sx, sy))
-        while (history.size > 1 && now - history.peekFirst()!!.t > 700L) history.pollFirst()
 
-        // Pose with a short stability window to avoid flicker.
+        // Pose with a short stability window. Pinch reacts fast, palm slowly.
         val raw = classify(px, py, hs)
         if (raw != cand) {
             cand = raw
             candSince = now
         }
-        if (cand != pose && now - candSince >= STABLE_MS) {
+        val need = when {
+            raw == Pose.PINCH -> 40L
+            pose == Pose.PINCH -> 50L
+            raw == Pose.PALM -> 150L
+            else -> 90L
+        }
+        if (cand != pose && now - candSince >= need) {
             val old = pose
             pose = cand
-            onPoseChange(s, old, now, w)
+            onPoseChange(s, old, now, cfg, w, h)
         }
 
-        // Paused: only the "open palm" resume gesture is listened to.
         if (s.isPaused()) {
             val hold = holdStep(s, now, cfg)
             if (hold.first > 0f) {
@@ -161,32 +177,37 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
         val hold = holdStep(s, now, cfg)
         when (pose) {
             Pose.POINT -> {
-                curX = sx
-                curY = sy
+                if (!closing) {
+                    curX = sx
+                    curY = sy
+                }
                 s.cursor(CursorState(curX, curY, CursorMode.POINT, 0f, "Move"))
             }
-            Pose.PINCH -> pinchUpdate(s, now, sx, sy, w)
-            Pose.TWO -> scrollUpdate(s, now, cfg, w, h)
+            Pose.PINCH -> pinchUpdate(s, now, sx, sy, w, cfg)
+            Pose.PALM -> palmUpdate(s, w, h, cfg)
+            Pose.THUMB_UP, Pose.THUMB_DOWN -> thumbUpdate(s, now)
             else -> {
-                val label = hold.second ?: when (pose) {
-                    Pose.FIST -> "Rest"
-                    else -> null
-                }
-                s.cursor(CursorState(curX, curY, CursorMode.IDLE, hold.first, label))
+                s.cursor(CursorState(curX, curY, CursorMode.IDLE, hold.first, hold.second ?: restLabel()))
             }
         }
     }
 
     fun reset() {
+        val s = sinkProvider()
+        if (touching && s != null) s.touchEnd(touchX, touchY)
+        touching = false
         pose = Pose.NONE
         cand = Pose.NONE
         holdPose = Pose.NONE
         lastSeen = 0L
         hasPos = false
-        history.clear()
         fx.reset()
         fy.reset()
+        pfx.reset()
+        pfy.reset()
     }
+
+    private fun restLabel(): String? = null
 
     // ---------------------------------------------------------------- pose
 
@@ -201,14 +222,20 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
 
         // Pinch with hysteresis. The index must not be tucked into a fist.
         val pr = dist(px, py, 4, 8) / hs
-        val indexNotCurled = dist(px, py, 8, 0) > 1.15f * hs
-        val pinch = (if (pinchRaw) pr < 0.45f else pr < 0.30f) && indexNotCurled
+        val indexNotCurled = dist(px, py, 8, 0) > 1.1f * hs
+        val pinch = (if (pinchRaw) pr < 0.55f else pr < 0.36f) && indexNotCurled
         pinchRaw = pinch
+        // Fingers are closing in: freeze the cursor so the tap lands where you aimed.
+        closing = indexNotCurled && pr < 0.75f
         if (pinch) return Pose.PINCH
 
+        if (idx && mid && ring && pnk) return if (thumbOut) Pose.PALM else Pose.FOUR
         if (idx && !mid && !ring && !pnk) return Pose.POINT
         if (idx && mid && !ring && !pnk) return Pose.TWO
-        if (idx && mid && ring && pnk) return Pose.PALM
+        if (idx && mid && ring && !pnk) return Pose.THREE
+        if (idx && !mid && !ring && pnk) return Pose.ROCK
+        if (idx && mid && !ring && pnk) return Pose.MENU3
+        if (!idx && !mid && !ring && pnk) return if (thumbOut) Pose.SHAKA else Pose.PINKY
         if (!idx && !mid && !ring && !pnk) {
             if (thumbOut) {
                 val vy = (py[0] - py[4]) / hs   // image y grows downward
@@ -223,115 +250,152 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
     private fun dist(px: FloatArray, py: FloatArray, a: Int, b: Int): Float =
         hypot(px[a] - px[b], py[a] - py[b])
 
-    private fun onPoseChange(s: ControlSink, old: Pose, now: Long, w: Float) {
-        if (old == Pose.PINCH) pinchEnd(s, now, w)
+    private fun onPoseChange(s: ControlSink, old: Pose, now: Long, cfg: Cfg, w: Float, h: Float) {
+        if (old == Pose.PINCH) pinchEnd(s, now)
+        if (old == Pose.PALM) palmEnd(s)
         if (pose == Pose.PINCH) pinchBegin(now)
-        if (pose == Pose.TWO) {
-            scrollRef = handY
-            lastScroll = now
+        if (pose == Pose.PALM && !s.menuVisible() && !s.isPaused()) palmBegin(s, w, h)
+        if (pose == Pose.THUMB_UP || pose == Pose.THUMB_DOWN) {
+            thumbStart = now
+            nextVolume = now + 250L
+            thumbFired = false
         }
     }
 
     // ---------------------------------------------------------------- pinch
 
-    private fun positionAt(t: Long): Pair<Float, Float> {
-        var found: Sample? = null
-        val iter = history.descendingIterator()
-        while (iter.hasNext()) {
-            val sm = iter.next()
-            found = sm
-            if (sm.t <= t) break
-        }
-        return if (found != null) Pair(found.x, found.y) else Pair(curX, curY)
-    }
-
     private fun pinchBegin(now: Long) {
         pinchStart = now
-        dragging = false
-        longFired = false
-        // Use where the fingertip was just before the pinch, so closing the fingers does not shift the tap.
-        val p = positionAt(now - ANCHOR_LAG_MS)
-        anchorX = p.first
-        anchorY = p.second
+        touching = false
+        grabbed = false
+        // The cursor was frozen while the fingers closed, so this is where you aimed.
+        anchorX = curX
+        anchorY = curY
     }
 
-    private fun pinchUpdate(s: ControlSink, now: Long, sx: Float, sy: Float, w: Float) {
-        curX = sx
-        curY = sy
+    private fun pinchUpdate(s: ControlSink, now: Long, sx: Float, sy: Float, w: Float, cfg: Cfg) {
+        // Cursor stays put until you start moving on purpose.
         val menu = s.menuVisible()
-        if (!dragging && !longFired && !menu) {
-            val d = hypot(curX - anchorX, curY - anchorY)
-            if (d > 0.06f * w) {
-                dragging = true
-            } else if (now - pinchStart > LONG_PRESS_MS) {
-                longFired = true
-                s.longPress(anchorX, anchorY)
+        if (!menu) {
+            if (!touching) {
+                val d = hypot(sx - anchorX, sy - anchorY)
+                if (d > 0.04f * w) {
+                    touching = true
+                    touchX = anchorX
+                    touchY = anchorY
+                    s.touchBegin(anchorX, anchorY, 1L)
+                } else if (now - pinchStart > GRAB_MS) {
+                    touching = true
+                    grabbed = true
+                    touchX = anchorX
+                    touchY = anchorY
+                    s.touchBegin(anchorX, anchorY, 450L)
+                }
+            }
+            if (touching) {
+                curX = sx
+                curY = sy
+                touchX = curX
+                touchY = curY
+                s.touchMove(touchX, touchY)
             }
         }
-        if (dragging) {
-            s.cursor(CursorState(curX, curY, CursorMode.DRAG, 0f, "Swipe", anchorX, anchorY))
+        if (touching) {
+            s.cursor(CursorState(curX, curY, CursorMode.DRAG, 0f, if (grabbed) "Move" else "Drag", anchorX, anchorY))
         } else {
-            val prog = if (longFired || menu) 0f
-            else ((now - pinchStart).toFloat() / LONG_PRESS_MS).coerceIn(0f, 1f)
-            s.cursor(CursorState(anchorX, anchorY, CursorMode.PINCH, prog, if (longFired) "Long press" else "Click"))
+            val prog = if (menu) 0f else ((now - pinchStart).toFloat() / GRAB_MS).coerceIn(0f, 1f)
+            s.cursor(CursorState(anchorX, anchorY, CursorMode.PINCH, prog, "Tap"))
         }
     }
 
-    private fun pinchEnd(s: ControlSink, now: Long, w: Float) {
+    private fun pinchEnd(s: ControlSink, now: Long) {
         if (s.menuVisible()) {
-            if (!longFired) s.menuTap(anchorX, anchorY)
+            if (!touching) s.menuTap(anchorX, anchorY)
+            touching = false
             return
         }
-        when {
-            dragging -> {
-                val d = hypot(curX - anchorX, curY - anchorY)
-                val dur = (d / 3f).toLong().coerceIn(120L, 450L)
-                s.swipe(anchorX, anchorY, curX, curY, dur)
-            }
-            longFired -> Unit
-            else -> s.tap(anchorX, anchorY)
+        if (touching) {
+            s.touchEnd(touchX, touchY)
+            touching = false
+        } else if (now - pinchStart >= 40L) {
+            s.tap(anchorX, anchorY)
         }
-        dragging = false
     }
 
-    // ---------------------------------------------------------------- scroll
+    // ---------------------------------------------------------------- palm scroll
 
-    private fun scrollUpdate(s: ControlSink, now: Long, cfg: Cfg, w: Float, h: Float) {
-        val dy = handY - scrollRef          // negative = hand moved up
-        val dead = 0.08f
-        val mag = abs(dy)
-        var label = "Scroll"
-        if (mag > dead) {
-            val handUp = dy < 0f
-            val contentUp = handUp != cfg.invertScroll    // finger swipes up -> reveals content below
-            label = if (contentUp) "Scroll down" else "Scroll up"
-            val interval = (420f - 220f * min(1f, (mag - dead) / 0.15f)).toLong()
-            if (now - lastScroll > interval && !s.isGestureBusy()) {
-                val len = 0.30f * h
-                val cx = curX.coerceIn(0.1f * w, 0.9f * w)
-                val cy = h / 2f
-                if (contentUp) s.swipe(cx, cy + len / 2f, cx, cy - len / 2f, 280L)
-                else s.swipe(cx, cy - len / 2f, cx, cy + len / 2f, 280L)
-                lastScroll = now
-            }
+    private fun palmBegin(s: ControlSink, w: Float, h: Float) {
+        palmRefX = palmX
+        palmRefY = palmY
+        touching = true
+        touchX = w / 2f
+        touchY = h * 0.5f
+        s.touchBegin(touchX, touchY, 1L)
+    }
+
+    private fun palmUpdate(s: ControlSink, w: Float, h: Float, cfg: Cfg) {
+        if (!touching) {
+            s.cursor(CursorState(curX, curY, CursorMode.IDLE, 0f, null))
+            return
         }
-        s.cursor(CursorState(curX, curY, CursorMode.SCROLL, 0f, label))
+        val dx = palmX - palmRefX
+        var dy = palmY - palmRefY
+        if (cfg.invertScroll) dy = -dy
+        val x = (w / 2f + dx).coerceIn(0.05f * w, 0.95f * w)
+        val y = (h * 0.5f + dy).coerceIn(0.08f * h, 0.92f * h)
+        touchX = x
+        touchY = y
+        s.touchMove(x, y)
+        s.cursor(CursorState(x, y, CursorMode.SCROLL, 0f, "Scroll"))
+    }
+
+    private fun palmEnd(s: ControlSink) {
+        if (touching) {
+            s.touchEnd(touchX, touchY)
+            touching = false
+        }
+    }
+
+    // ---------------------------------------------------------------- thumbs
+
+    private fun thumbUpdate(s: ControlSink, now: Long) {
+        val up = pose == Pose.THUMB_UP
+        if (s.isRinging()) {
+            val prog = ((now - thumbStart).toFloat() / 700f).coerceIn(0f, 1f)
+            if (!thumbFired && now - thumbStart >= 700L) {
+                thumbFired = true
+                if (up) s.answerCall() else s.declineCall()
+            }
+            s.cursor(CursorState(curX, curY, CursorMode.IDLE, if (thumbFired) 0f else prog, if (up) "Answer" else "Decline"))
+            return
+        }
+        if (now >= nextVolume) {
+            nextVolume = now + 450L
+            s.perform(if (up) MenuAction.VOLUME_UP else MenuAction.VOLUME_DOWN)
+        }
+        s.cursor(CursorState(curX, curY, CursorMode.IDLE, 0f, if (up) "Volume +" else "Volume -"))
     }
 
     // ---------------------------------------------------------------- hold gestures
 
     private fun holdNeeded(s: ControlSink, cfg: Cfg): Long {
-        if (s.isPaused()) return if (pose == Pose.PALM) cfg.holdMs * 3L / 2L else 0L
+        if (s.isPaused()) return if (pose == Pose.THREE) cfg.holdMs * 3L / 2L else 0L
         return when (pose) {
-            Pose.PALM, Pose.THUMB_UP, Pose.THUMB_DOWN -> cfg.holdMs.toLong()
+            Pose.FIST, Pose.TWO, Pose.ROCK, Pose.SHAKA, Pose.PINKY, Pose.FOUR, Pose.MENU3 -> cfg.holdMs.toLong()
+            Pose.THREE -> cfg.holdMs * 3L / 2L
             else -> 0L
         }
     }
 
     private fun holdLabel(s: ControlSink): String? = when (pose) {
-        Pose.PALM -> if (s.isPaused()) "Resume" else if (s.menuVisible()) "Close menu" else "Menu"
-        Pose.THUMB_UP -> if (s.isRinging()) "Answer" else "Home"
-        Pose.THUMB_DOWN -> if (s.isRinging()) "Decline" else "Back"
+        Pose.FIST -> "Back"
+        Pose.TWO -> "Home"
+        Pose.ROCK -> "Recent apps"
+        Pose.SHAKA -> "Notifications"
+        Pose.PINKY -> "Play / pause"
+        Pose.FOUR -> "Screenshot"
+        Pose.THREE -> if (s.isPaused()) "Resume" else "Pause"
+        Pose.MENU3 -> if (s.menuVisible()) "Close menu" else "Menu"
         else -> null
     }
 
@@ -362,11 +426,20 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
     }
 
     private fun fireHold(s: ControlSink) {
-        when {
-            s.isPaused() -> s.setPaused(false)
-            pose == Pose.PALM -> s.toggleMenu()
-            pose == Pose.THUMB_UP -> if (s.isRinging()) s.answerCall() else s.home()
-            pose == Pose.THUMB_DOWN -> if (s.isRinging()) s.declineCall() else s.back()
+        if (s.isPaused()) {
+            if (pose == Pose.THREE) s.setPaused(false)
+            return
+        }
+        when (pose) {
+            Pose.FIST -> s.perform(MenuAction.BACK)
+            Pose.TWO -> s.perform(MenuAction.HOME)
+            Pose.ROCK -> s.perform(MenuAction.RECENTS)
+            Pose.SHAKA -> s.perform(MenuAction.NOTIFICATIONS)
+            Pose.PINKY -> s.perform(MenuAction.PLAY_PAUSE)
+            Pose.FOUR -> s.perform(MenuAction.SCREENSHOT)
+            Pose.THREE -> s.setPaused(true)
+            Pose.MENU3 -> s.toggleMenu()
+            else -> Unit
         }
     }
 
@@ -375,15 +448,20 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
     private fun handleLost(s: ControlSink, now: Long) {
         if (lastSeen == 0L) return
         val gap = now - lastSeen
-        if (gap < 350L) return
+        if (gap < 250L) return
+        if (touching) {
+            s.touchEnd(touchX, touchY)
+            touching = false
+        }
         pose = Pose.NONE
         cand = Pose.NONE
         holdPose = Pose.NONE
         pinchRaw = false
-        dragging = false
-        history.clear()
+        closing = false
         fx.reset()
         fy.reset()
+        pfx.reset()
+        pfy.reset()
         if (s.isPaused() || gap > 2500L || !hasPos) {
             s.hideCursor()
         } else {
@@ -392,9 +470,7 @@ class GestureEngine(context: Context, private val sinkProvider: () -> ControlSin
     }
 
     companion object {
-        private const val STABLE_MS = 70L
-        private const val ANCHOR_LAG_MS = 180L
-        private const val LONG_PRESS_MS = 650L
+        private const val GRAB_MS = 450L
         private const val COOLDOWN_MS = 900L
     }
 }

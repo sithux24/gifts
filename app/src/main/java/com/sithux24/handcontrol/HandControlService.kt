@@ -14,12 +14,17 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.view.KeyEvent
 import android.telecom.TelecomManager
 import android.telephony.TelephonyManager
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import kotlin.math.hypot
 import androidx.core.content.ContextCompat
 
 /**
@@ -236,25 +241,25 @@ class HandControlService : AccessibilityService(), ControlSink {
         if (!ok) busy = false
     }
 
+    private fun buzz(ms: Long = 18L) {
+        if (!Prefs.load(this).haptic) return
+        try {
+            @Suppress("DEPRECATION")
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (e: Exception) {
+        }
+    }
+
     override fun tap(x: Float, y: Float) {
         main.post {
             val px = clampX(x)
             val py = clampY(y)
             val p = Path()
             p.moveTo(px, py)
-            dispatch(p, 50L)
+            dispatch(p, 45L)
             overlay?.flash(px, py, Color.rgb(102, 187, 106))
-        }
-    }
-
-    override fun longPress(x: Float, y: Float) {
-        main.post {
-            val px = clampX(x)
-            val py = clampY(y)
-            val p = Path()
-            p.moveTo(px, py)
-            dispatch(p, 750L)
-            overlay?.flash(px, py, Color.rgb(255, 167, 38))
+            buzz()
         }
     }
 
@@ -267,7 +272,104 @@ class HandControlService : AccessibilityService(), ControlSink {
         }
     }
 
-    override fun isGestureBusy(): Boolean = busy
+    // ---- live touch session: a finger that stays down and follows the hand
+
+    private var session: GestureDescription.StrokeDescription? = null
+    private var sessActive = false
+    private var sessEnding = false
+    private var sessInFlight = false
+    private var sessX = 0f
+    private var sessY = 0f
+    @Volatile private var sessTX = 0f
+    @Volatile private var sessTY = 0f
+    @Volatile private var sessLastUpdate = 0L
+
+    override fun touchBegin(x: Float, y: Float, holdMs: Long) {
+        main.post {
+            if (sessActive) resetSession()
+            val px = clampX(x)
+            val py = clampY(y)
+            val p = Path()
+            p.moveTo(px, py)
+            val st = GestureDescription.StrokeDescription(p, 0L, holdMs.coerceAtLeast(1L), true)
+            session = st
+            sessX = px
+            sessY = py
+            sessTX = px
+            sessTY = py
+            sessLastUpdate = SystemClock.uptimeMillis()
+            sessEnding = false
+            sessActive = true
+            if (holdMs > 100L) buzz(30L)
+            sendSession(st)
+        }
+    }
+
+    override fun touchMove(x: Float, y: Float) {
+        sessTX = clampX(x)
+        sessTY = clampY(y)
+        sessLastUpdate = SystemClock.uptimeMillis()
+    }
+
+    override fun touchEnd(x: Float, y: Float) {
+        main.post {
+            if (!sessActive) return@post
+            sessTX = clampX(x)
+            sessTY = clampY(y)
+            sessEnding = true
+            if (!sessInFlight) nextSegment()
+        }
+    }
+
+    private fun resetSession() {
+        sessActive = false
+        sessEnding = false
+        sessInFlight = false
+        session = null
+    }
+
+    private fun sendSession(st: GestureDescription.StrokeDescription) {
+        sessInFlight = true
+        val g = GestureDescription.Builder().addStroke(st).build()
+        val ok = dispatchGesture(g, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                main.post {
+                    sessInFlight = false
+                    nextSegment()
+                }
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                main.post { resetSession() }
+            }
+        }, null)
+        if (!ok) resetSession()
+    }
+
+    private fun nextSegment() {
+        if (!sessActive) return
+        val st = session ?: return
+        if (!sessEnding && SystemClock.uptimeMillis() - sessLastUpdate > 1500L) sessEnding = true
+        val tx = sessTX
+        val ty = sessTY
+        val fin = sessEnding
+        val p = Path()
+        p.moveTo(sessX, sessY)
+        if (hypot(tx - sessX, ty - sessY) >= 1f) p.lineTo(tx, ty) else p.lineTo(sessX + 0.01f, sessY)
+        val next = try {
+            st.continueStroke(p, 0L, if (fin) 30L else 50L, !fin)
+        } catch (e: Exception) {
+            resetSession()
+            return
+        }
+        session = next
+        sessX = tx
+        sessY = ty
+        if (fin) sessActive = false
+        sendSession(next)
+    }
+
+    private fun isTouchBusy() = sessActive
 
     // ------------------------------------------------------------ ControlSink: menu
 
@@ -311,22 +413,31 @@ class HandControlService : AccessibilityService(), ControlSink {
 
     private fun runMenuAction(a: MenuAction) {
         when (a) {
-            MenuAction.VOLUME_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
-            MenuAction.VOLUME_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+            MenuAction.VOLUME_UP, MenuAction.VOLUME_DOWN, MenuAction.MUTE, MenuAction.PLAY_PAUSE -> execute(a)
             MenuAction.CLOSE -> closeMenuNow()
             MenuAction.PAUSE -> {
                 closeMenuNow()
-                setPaused(true)
+                execute(a)
             }
             else -> {
                 closeMenuNow()
                 // Let the menu disappear before the action runs.
-                main.postDelayed({ runGlobal(a) }, 180L)
+                main.postDelayed({ execute(a) }, 180L)
             }
         }
     }
 
-    private fun runGlobal(a: MenuAction) {
+    /** Called by the gesture engine for hold gestures and thumbs. */
+    override fun perform(action: MenuAction) {
+        main.post {
+            closeMenuNow()
+            showNotice(action.label)
+            buzz(25L)
+            execute(action)
+        }
+    }
+
+    private fun execute(a: MenuAction) {
         when (a) {
             MenuAction.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
             MenuAction.BACK -> performGlobalAction(GLOBAL_ACTION_BACK)
@@ -340,7 +451,12 @@ class HandControlService : AccessibilityService(), ControlSink {
             MenuAction.LOCK ->
                 if (Build.VERSION.SDK_INT >= 28) performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
                 else showNotice("Lock screen needs Android 9 or newer")
-            else -> Unit
+            MenuAction.VOLUME_UP -> adjustVolume(AudioManager.ADJUST_RAISE)
+            MenuAction.VOLUME_DOWN -> adjustVolume(AudioManager.ADJUST_LOWER)
+            MenuAction.MUTE -> adjustVolume(AudioManager.ADJUST_TOGGLE_MUTE)
+            MenuAction.PLAY_PAUSE -> mediaKey(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+            MenuAction.PAUSE -> setPaused(true)
+            MenuAction.CLOSE -> Unit
         }
     }
 
@@ -349,22 +465,11 @@ class HandControlService : AccessibilityService(), ControlSink {
         am.adjustVolume(direction, AudioManager.FLAG_SHOW_UI)
     }
 
-    // ------------------------------------------------------------ ControlSink: system buttons
-
-    override fun home() {
-        main.post {
-            closeMenuNow()
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            showNotice("Home")
-        }
-    }
-
-    override fun back() {
-        main.post {
-            closeMenuNow()
-            performGlobalAction(GLOBAL_ACTION_BACK)
-            showNotice("Back")
-        }
+    private fun mediaKey(code: Int) {
+        val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val t = SystemClock.uptimeMillis()
+        am.dispatchMediaKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, code, 0))
+        am.dispatchMediaKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, code, 0))
     }
 
     // ------------------------------------------------------------ ControlSink: calls

@@ -39,6 +39,7 @@ class CameraTrackingService : LifecycleService() {
     private var executor: ExecutorService? = null
     private var tracker: HandTracker? = null
     private var engine: GestureEngine? = null
+    private var closeDetector: CloseModeDetector? = null
     private var provider: ProcessCameraProvider? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -118,11 +119,23 @@ class CameraTrackingService : LifecycleService() {
 
         val eng = GestureEngine(this) { HandControlService.instance }
         engine = eng
+        val close = CloseModeDetector { HandControlService.instance }
+        closeDetector = close
+        var wasClose = false
         try {
             tracker = HandTracker(
                 this,
                 listener = { hand, t -> eng.onFrame(hand, t) },
-                onError = { msg -> android.util.Log.w("HandControl", msg) }
+                onError = { msg -> android.util.Log.w("HandControl", msg) },
+                closeMode = {
+                    val c = Prefs.getBool(this, Prefs.KEY_CLOSE, false)
+                    if (c != wasClose) {
+                        wasClose = c
+                        if (c) eng.reset() else close.reset()
+                    }
+                    c
+                },
+                onLuma = { l, w, h, t -> close.onLuma(l, w, h, t) }
             )
         } catch (e: Exception) {
             Toast.makeText(this, "Could not start hand tracking: ${e.message}", Toast.LENGTH_LONG).show()
@@ -138,7 +151,7 @@ class CameraTrackingService : LifecycleService() {
                 provider = p
                 val selector = ResolutionSelector.Builder()
                     .setResolutionStrategy(
-                        ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                        ResolutionStrategy(Size(320, 240), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                     )
                     .build()
                 val analysis = ImageAnalysis.Builder()
@@ -168,6 +181,7 @@ class CameraTrackingService : LifecycleService() {
         tracker = null
         engine?.reset()
         engine = null
+        closeDetector = null
         executor?.shutdown()
         executor = null
         HandControlService.instance?.hideCursor()

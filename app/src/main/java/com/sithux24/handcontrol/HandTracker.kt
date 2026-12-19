@@ -17,7 +17,9 @@ import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 class HandTracker(
     context: Context,
     private val listener: (Hand?, Long) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String) -> Unit,
+    private val closeMode: () -> Boolean,
+    private val onLuma: (IntArray, Int, Int, Long) -> Unit
 ) {
     private var landmarker: HandLandmarker? = null
     private var lastTimestamp = 0L
@@ -59,6 +61,22 @@ class HandTracker(
         val matrix = Matrix()
         matrix.postRotate(rotation.toFloat())
         matrix.postScale(-1f, 1f)   // front camera: mirror so moving right moves the cursor right
+
+        if (closeMode()) {
+            // Close mode: only brightness matters, so use a tiny grid and skip hand tracking.
+            val small = Bitmap.createScaledBitmap(frame, 32, 24, true)
+            val up = Bitmap.createBitmap(small, 0, 0, small.width, small.height, matrix, true)
+            val w = up.width
+            val h = up.height
+            val px = IntArray(w * h)
+            up.getPixels(px, 0, w, 0, 0, w, h)
+            val luma = IntArray(w * h) {
+                val c = px[it]
+                (((c shr 16) and 0xFF) * 77 + ((c shr 8) and 0xFF) * 150 + (c and 0xFF) * 29) shr 8
+            }
+            onLuma(luma, w, h, SystemClock.uptimeMillis())
+            return
+        }
         val upright = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, matrix, true)
 
         var ts = SystemClock.uptimeMillis()

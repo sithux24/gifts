@@ -74,33 +74,49 @@ class MainActivity : Activity() {
         root.addView(small("On Xiaomi / Redmi also open Settings > Apps > Manage apps > Hand Control, turn on Autostart, and set Battery saver to No restrictions."))
 
         root.addView(section("Settings"))
-        root.addView(slider("Cursor speed (higher = move your hand less)", Prefs.KEY_SPEED, 0, 100, 50))
-        root.addView(slider("Smoothing (higher = steadier, slightly slower)", Prefs.KEY_SMOOTH, 0, 100, 50))
-        root.addView(slider("Hold time for Home / Back / Menu (ms)", Prefs.KEY_HOLD, 400, 1500, 800))
-        root.addView(slider("Cursor size", Prefs.KEY_CURSOR, 14, 40, 22))
+        root.addView(toggle("Close mode (hand 3-4 cm from the camera)", Prefs.KEY_CLOSE, false))
+        root.addView(slider("Cursor speed (higher = move your hand less)", Prefs.KEY_SPEED, 0, 100, 55))
+        root.addView(slider("Smoothing (higher = steadier, slightly slower)", Prefs.KEY_SMOOTH, 0, 100, 55))
+        root.addView(slider("Hold time for command gestures (ms)", Prefs.KEY_HOLD, 500, 2000, 1000))
+        root.addView(slider("Cursor size", Prefs.KEY_CURSOR, 5, 30, 9))
+        root.addView(toggle("Vibrate on tap and commands", Prefs.KEY_HAPTIC, true))
         root.addView(toggle("Show gesture names next to the cursor", Prefs.KEY_LABELS, true))
         root.addView(toggle("Reverse scroll direction", Prefs.KEY_INVERT, false))
 
-        root.addView(section("Gestures"))
+        root.addView(section("Normal mode (hand 30-60 cm)"))
         root.addView(
             body(
-                "Point (index finger only): move the cursor.\n\n" +
-                    "Pinch (thumb + index) and let go: tap.\n" +
-                    "Pinch and keep still: long press.\n" +
-                    "Pinch, move, let go: swipe from where you pinched to where you let go (use it for pages, photos, sliders).\n\n" +
-                    "Two fingers up (index + middle): scroll. Raise your hand above where you started to scroll down, lower it to scroll up. The further you go, the faster.\n\n" +
-                    "Open palm, hold: quick menu (Home, Back, Recent apps, Notifications, Quick settings, Screenshot, Volume, Lock, Power menu, Pause). Point at a tile and pinch.\n" +
-                    "Thumb up, hold: Home. Thumb down, hold: Back.\n" +
-                    "While a call is ringing: thumb up answers, thumb down declines.\n" +
-                    "Fist: rest, nothing happens.\n\n" +
-                    "To pause: Quick menu > Pause, or the Pause button in the notification. To resume: hold an open palm a bit longer."
+                "Index finger only: cursor. The cursor freezes while you close your fingers, so taps land where you aimed.\n" +
+                    "Pinch and let go: tap.\n" +
+                    "Pinch and move: drag / scroll.\n" +
+                    "Pinch, hold still, then move: grab and move an icon (also a long press if you do not move).\n" +
+                    "Open palm, move: scroll / swipe. The page follows your palm.\n" +
+                    "Thumb up / down: volume up / down (hold to keep going).\n\n" +
+                    "Hold for 1 second:\n" +
+                    "   fist = back\n" +
+                    "   two fingers (index + middle) = home\n" +
+                    "   index + little finger = recent apps\n" +
+                    "   thumb + little finger = notifications\n" +
+                    "   little finger only = play / pause\n" +
+                    "   four fingers, thumb across the palm = screenshot\n" +
+                    "   index + middle + little finger = quick menu (quick settings, lock, power, mute...)\n" +
+                    "Hold three fingers (index + middle + ring) for 1.5 seconds: pause / resume.\n" +
+                    "While a call rings: thumb up answers, thumb down declines."
+            )
+        )
+        root.addView(section("Close mode (hand 3-4 cm)"))
+        root.addView(
+            body(
+                "Pass your hand up / down / left / right over the camera: swipe.\n" +
+                    "Cover the camera for 1 second, then lift: tap the middle of the screen.\n" +
+                    "Cover the camera for 2 seconds: back."
             )
         )
         root.addView(section("Tips"))
         root.addView(
             body(
-                "Good light on your hand and a plain background help most. Keep your hand about 30-50 cm from the camera, fingers facing up.\n\n" +
-                    "It cannot unlock the phone from the lock screen. Typing: tap the microphone key on your keyboard and speak."
+                "Good light on your hand and a plain background help most. Keep fingers pointing up and the hand 30-50 cm away.\n\n" +
+                    "It cannot unlock the phone from the lock screen. For typing, tap the microphone key on your keyboard and speak."
             )
         )
     }
